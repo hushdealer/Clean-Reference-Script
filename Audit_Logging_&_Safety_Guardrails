@@ -1,0 +1,48 @@
+# Connect to Microsoft Graph (scoped permissions) and Exchange Online
+Connect-MgGraph -Scopes "User.ReadWrite.All", "GroupMember.ReadWrite.All", "Directory.ReadWrite.All"
+Connect-ExchangeOnline -ShowBanner:$false
+
+$Users = Import-Csv -Path "C:\Temp\ContractorsOffboard.csv"
+$AuditLog = @()
+
+foreach ($Row in $Users) {
+    $UPN = $Row.UserPrincipalName
+    $Manager = $Row.ManagerUPN
+
+    try {
+        $User = Get-MgUser -UserId $UPN -Property Id, DisplayName, AccountEnabled -ErrorAction Stop
+
+        # 1. Disable sign-in and revoke all active refresh tokens immediately
+        Update-MgUser -UserId $User.Id -AccountEnabled:$false
+        Revoke-MgUserSignInSession -UserId $User.Id
+
+        # 2. Convert mailbox to Shared BEFORE removing licenses & delegate to manager
+        Set-Mailbox -Identity $UPN -Type Shared -HiddenFromAddressListsEnabled $true
+        if ($Manager) {
+            Add-MailboxPermission -Identity $UPN -User $Manager -AccessRights FullAccess -InheritanceType All -AutoMapping $false
+        }
+
+        # 3. Remove from assigned groups (triggers SCIM deprovisioning in SaaS apps)
+        $Groups = Get-MgUserMemberOf -UserId $User.Id
+        foreach ($Group in $Groups) {
+            if ($Group.AdditionalProperties["@odata.type"] -eq "#microsoft.graph.group") {
+                Remove-MgGroupMemberByRef -GroupId $Group.Id -DirectoryObjectId $User.Id -ErrorAction SilentlyContinue
+            }
+        }
+
+        # 4. Reclaim all directly assigned M365 licenses
+        $AssignedLicenses = (Get-MgUserLicenseDetail -UserId $User.Id).SkuId
+        if ($AssignedLicenses) {
+            Set-MgUserLicense -UserId $User.Id -AddLicenses @{} -RemoveLicenses $AssignedLicenses
+        }
+
+        $AuditLog += [PSCustomObject]@{ Timestamp = (Get-Date); User = $UPN; Status = "Success"; Notes = "Disabled, Shared Mailbox set, Licenses reclaimed" }
+    }
+    catch {
+        $AuditLog += [PSCustomObject]@{ Timestamp = (Get-Date); User = $UPN; Status = "Failed"; Notes = $_.Exception.Message }
+    }
+}
+
+$AuditLog | Export-Csv -Path "C:\Temp\Offboard_Audit_$(Get-Date -Format 'yyyyMMdd_HHmm').csv" -NoTypeInformation
+Disconnect-MgGraph
+Disconnect-ExchangeOnline -Confirm:$false
