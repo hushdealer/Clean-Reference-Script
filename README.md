@@ -1,0 +1,1 @@
+build safety checks into the script: verifying each UPN exists before running actions, wrapping calls in try/catch blocks, and exporting a timestamped CSV audit log of every action taken so we have clean evidence for SOC 2 / ISO 27001 audits and Jira ticket closure.
